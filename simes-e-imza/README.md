@@ -101,10 +101,14 @@ Notlar
 
 TLS doğrulama **varsayılan açık**
 - **TLS hatasında güvensiz moda düşülmez.** Bunun yerine:
+
   ```
   Sunucuya ulaşılamıyor veya TLS doğrulaması başarısız.
+  
   Olası nedenler: ağ erişimi yok, kurumsal vekil sunucu sertifikası eksik.
+  
   Yöneticinizden kurum CA sertifikasını kurmasını isteyin:
+  
     sudo cp kurum-ca.crt /usr/local/share/ca-certificates/ && sudo update-ca-certificates
   ```
 
