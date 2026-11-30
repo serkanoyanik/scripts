@@ -1,11 +1,21 @@
 #!/usr/bin/env bash
+########################################################
+# Geliştirici	: Serkan Oyanık
+# E-Posta	: nakrerkan@gmail.com	
+# github	: https://github.com/serkanoyanik/
+# Bu script kişisel kullanım için oluşturulmuştur.
+# Lütfen emeğe saygı gösterin, kullanacak ve
+# paylaşacaksanız github adresimi kaynak olarak gösterin.
+########################################################
 # simes-pcsc-fix — SiMES Pardus 25 PC/SC uyumluluk + sürüm yükseltme aracı.
-# v3.2.0-9: YALNIZCA Pardus 25. İki katman (kullanıcı/sistem).
-#   SimesIstemci yoksa KURAR; eski sürümse güvenli YÜKSELTİR; varsa yamalar.
-#   Tüm kullanıcı çıktıları Türkçe karakterlidir.
+# v3.2.0-12: GÜVENLİK TURU
+#   P1: TLS doğrulama yedeği (-k) kaldırıldı
+#   P2: İndirme URL'si https + ms.hmb.gov.tr/uploads ile sabitlendi
+#   P3: Kurulum betiği beyaz listesi + bash -c interpolasyonu kaldırıldı
+#   P5: Zip Slip (dizin dışına yazma) denetimi
 set -u
 umask 022
-VERSION="3.2.0-9"
+VERSION="3.2.0-12"
 MARKER="# simes-pcsc-fix: Pardus 25 libpcsclite.so.1 uyumlulugu - kaldirmak icin: simes-pcsc-fix --revert"
 STAMP_NAME=".simes-pcsc-fix-version"
 PROP_PREFIX="-Dsun.security.smartcardio.library="
@@ -20,6 +30,7 @@ EMBED_END="#@@EMBED-AGENT-END@@"
 BARE_OVERRIDE="libpcsclite.so.1.0.0"
 SIMES_PAGE="https://www.hmb.gov.tr/simes-kurulum-dosyalari"
 DEFAULT_SIMES_URL="https://ms.hmb.gov.tr/uploads/2026/10/simes-desktop-agent-3.2.0-42-8dbea2f9dcb73a61.zip"
+KAMUSM_URL="https://kamusm.bilgem.tubitak.gov.tr/islemler/surucu_yukleme_servisi/"
 UA="Mozilla/5.0 (X11; Linux x86_64) simes-pcsc-fix/$VERSION"
 SELF="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
 QUIET=0
@@ -29,6 +40,16 @@ ALL=0
 BOOTSTRAP=0
 NO_UPGRADE=0
 FORCE_REINSTALL=0
+SKIP_USB_CHECK="${SIMES_SKIP_USB_CHECK:-0}"
+USB_VIDPID="${SIMES_USB_IDS:-2406:6407}"
+USB_KEYWORDS='sanho|atr19|atr20|acr38|acr39|acr122|gemalto|idbridge|gemplus|omnikey|cardman|milko|ccid|smartcard|smart card|chipcard|etoken|safenet|aladdin|feitian|identiv|reiner|vasco|bit4id|asekey|usb token'
+USB_NOISE='hub|mouse|keyboard|led controller|audio|webcam|camera|bluetooth|ethernet|printer'
+USB_RESCUE='ccid|smartcard|smart card|token|sanho|atr19|atr20'
+USB_CACHE=""
+USB_DESC=""
+ALLOW_INSECURE_TLS="${SIMES_ALLOW_INSECURE_TLS:-0}"
+CURL_TLS=()
+WGET_TLS=()
 SYSTEM_LAYER_DONE=0
 SYSTEM_MISSING=""
 SYSTEM_HINT_SHOWN=0
@@ -52,14 +73,15 @@ usage() {
 local n="${0##*/}"
 cat <<EOF
 Kullanım: $n [SEÇENEK]
-(seçenek yok)     SimesIstemci yoksa KURAR; eski sürümse YÜKSELTİR; varsa yamalar
---system-setup    SİSTEM katmanı (root, makine başına BİR KEZ)
+(seçenek yok)     Cihaz denetimi → SimesIstemci yoksa KURAR; eski sürümse YÜKSELTİR; varsa yamalar
+--system-setup    SİSTEM katmanı (root, makine başına BİR KEZ; cihaz denetimi vardır)
 --check           Durum raporu (yazmaz, kurmaz, silmez)
 --revert          Eklenen satırları, ajanı ve sürüm damgasını kaldır
 --verify          SiMES'in kendi kodu okuyucuyu görüyor mu (teşhis)
 --install         Kurulumu açıkça tetikle
 --force-reinstall Sürüm ne olursa olsun kaldırıp yeniden kur
 --no-upgrade      Sürüm yükseltme adımını atla (yalnızca yamala)
+--skip-usb-check  USB e-imza cihaz denetimini atla
 --dir YOL         Yalnızca bu kurulum dizinini işle
 --all             Tüm kullanıcıları işle (root)
 --no-deps         akia/pcscd denetimini atla
@@ -72,12 +94,15 @@ Kullanım: $n [SEÇENEK]
 --help            Bu metin
 
 Ortam değişkenleri:
-  SIMES_REQUIRE_SYSTEM=1  Sistem katmanı eksikse durdur (katı kip)
-  SIMES_AUTH_TRIES=60     Portal bekleme deneme sayısı (x5 sn)
-  SIMES_PROGRESS_STEP=5   simple kipinde yüzde adımı
-  SIMES_DEBUG=1           URL/sayfa tanılama çıktısı
+  SIMES_SKIP_USB_CHECK=1     Cihaz denetimini atla
+  SIMES_USB_IDS="2406:6407"  Ek VID:PID listesi
+  SIMES_REQUIRE_SYSTEM=1     Sistem katmanı eksikse durdur
+  SIMES_AUTH_TRIES=60        Portal bekleme deneme sayısı (x5 sn)
+  SIMES_PROGRESS_STEP=5      simple kipinde yüzde adımı
+  SIMES_DEBUG=1              URL/sayfa tanılama çıktısı
+  SIMES_ALLOW_INSECURE_TLS=1 TLS doğrulamayı kapat (ÖNERİLMEZ, MITM riski)
 
-Çıkış kodları: 0 başarılı, 1 eksik katman/onarım gerekli, 2 hata.
+Çıkış kodları: 0 başarılı, 1 eksik katman/onarım gerekli, 2 hata, 3 e-imza cihazı yok.
 Yalnızca Pardus 25.x'te çalışır.
 EOF
 }
@@ -90,6 +115,7 @@ case "$1" in
 --install)         BOOTSTRAP=1 ;;
 --force-reinstall) FORCE_REINSTALL=1 ;;
 --no-upgrade)      NO_UPGRADE=1 ;;
+--skip-usb-check)  SKIP_USB_CHECK=1 ;;
 --all)             ALL=1 ;;
 --no-deps)         NO_DEPS=1 ;;
 --quiet)           QUIET=1 ;;
@@ -127,12 +153,152 @@ case "$ver" in
 *)
 err "Bu betik yalnızca Pardus 25.x için tasarlanmıştır."
 err "Tespit edilen sürüm: ${ver:-bilinmiyor} (${ad:-bilinmiyor})"
-err "Pardus 23'te PC/SC paketleri zaten uyumludur."
+err "Pardus 23'te Simes E-imza zaten sorunsuz çalışmaktadır."
 err "İşlem durduruldu; hiçbir dosya değiştirilmedi."
 exit 2 ;;
 esac
 }
 check_os
+# P1: TLS doğrulama varsayılan olarak AÇIK. Kaçış kapısı açıkça istenmelidir.
+if [ "$ALLOW_INSECURE_TLS" = "1" ]; then
+CURL_TLS=(-k)
+WGET_TLS=(--no-check-certificate)
+warn "UYARI: TLS sertifika doğrulaması KAPALI (SIMES_ALLOW_INSECURE_TLS=1)."
+warn "Bu kip araya girme (MITM) saldırılarına açıktır; yalnızca zorunluysa kullanın."
+fi
+# --------------------------------------------------------------------------
+# USB e-imza cihaz denetimi (salt okunur)
+# --------------------------------------------------------------------------
+usb_ccid_present() {
+local f iface devpath prod vid pid
+for f in /sys/bus/usb/devices/*/bInterfaceClass; do
+[ -r "$f" ] || continue
+[ "$(cat "$f" 2>/dev/null | tr -d ' \n')" = "0b" ] || continue
+iface="${f%/*}"; devpath="${iface%%:*}"
+prod="$(cat "$devpath/product" 2>/dev/null || true)"
+vid="$(cat "$devpath/idVendor" 2>/dev/null || true)"
+pid="$(cat "$devpath/idProduct" 2>/dev/null || true)"
+if [ -n "$prod" ]; then
+printf '%s (%s:%s)\n' "$prod" "${vid:-????}" "${pid:-????}"
+else
+printf 'CCID akıllı kart okuyucu (%s:%s)\n' "${vid:-????}" "${pid:-????}"
+fi
+return 0
+done
+return 1
+}
+usb_lsusb_match() {
+command -v lsusb >/dev/null 2>&1 || return 1
+local out line id desc want
+out="$(lsusb 2>/dev/null || true)"
+[ -n "$out" ] || return 1
+while IFS= read -r line; do
+[ -n "$line" ] || continue
+id="$(printf '%s' "$line" | grep -oE 'ID [0-9a-fA-F]{4}:[0-9a-fA-F]{4}' | awk '{print tolower($2)}')"
+[ -n "$id" ] || continue
+for want in $USB_VIDPID; do
+[ "$id" = "$(printf '%s' "$want" | tr 'A-Z' 'a-z')" ] || continue
+printf '%s\n' "$(printf '%s' "$line" | sed 's/^Bus [0-9]* Device [0-9]*: ID [0-9a-fA-F:]* //')"
+return 0
+done
+done <<< "$out"
+while IFS= read -r line; do
+[ -n "$line" ] || continue
+desc="$(printf '%s' "$line" | sed 's/^Bus [0-9]* Device [0-9]*: ID [0-9a-fA-F:]* //')"
+printf '%s' "$desc" | grep -qiE "$USB_KEYWORDS" || continue
+if printf '%s' "$desc" | grep -qiE "$USB_NOISE"; then
+printf '%s' "$desc" | grep -qiE "$USB_RESCUE" || continue
+fi
+printf '%s\n' "$desc"
+return 0
+done <<< "$out"
+return 1
+}
+usb_sysfs_id_match() {
+local d vid pid id want
+for d in /sys/bus/usb/devices/*; do
+case "$d" in *:*) continue ;; esac
+[ -r "$d/idVendor" ] && [ -r "$d/idProduct" ] || continue
+vid="$(cat "$d/idVendor" 2>/dev/null || true)"
+pid="$(cat "$d/idProduct" 2>/dev/null || true)"
+[ -n "$vid" ] && [ -n "$pid" ] || continue
+id="$(printf '%s:%s' "$vid" "$pid" | tr 'A-Z' 'a-z')"
+for want in $USB_VIDPID; do
+[ "$id" = "$(printf '%s' "$want" | tr 'A-Z' 'a-z')" ] || continue
+printf '%s (%s)\n' "$(cat "$d/product" 2>/dev/null || printf 'e-imza cihazı')" "$id"
+return 0
+done
+done
+return 1
+}
+usb_sysfs_name_match() {
+local d txt
+for d in /sys/bus/usb/devices/*; do
+case "$d" in *:*) continue ;; esac
+[ -r "$d/product" ] || [ -r "$d/manufacturer" ] || continue
+txt="$(cat "$d/product" "$d/manufacturer" 2>/dev/null | tr '\n' ' ')"
+[ -n "$txt" ] || continue
+printf '%s' "$txt" | grep -qiE "$USB_KEYWORDS" || continue
+if printf '%s' "$txt" | grep -qiE "$USB_NOISE"; then
+printf '%s' "$txt" | grep -qiE "$USB_RESCUE" || continue
+fi
+printf '%s\n' "$txt"
+return 0
+done
+return 1
+}
+usb_pcsc_match() {
+local out
+command -v opensc-tool >/dev/null 2>&1 || return 1
+out="$(opensc-tool -l 2>/dev/null || true)"
+[ -n "$out" ] || return 1
+printf '%s' "$out" | grep -qi 'no smart card readers' && return 1
+printf '%s' "$out" | grep -qE '^[[:space:]]*[0-9]+' || return 1
+printf '%s\n' "$(printf '%s' "$out" | grep -E '^[[:space:]]*[0-9]+' | head -n1 | sed 's/^[[:space:]]*//')"
+return 0
+}
+usb_token_desc() {
+local d
+d="$(usb_ccid_present)"     && { printf '%s' "$d"; return 0; }
+d="$(usb_lsusb_match)"      && { printf '%s' "$d"; return 0; }
+d="$(usb_sysfs_id_match)"   && { printf '%s' "$d"; return 0; }
+d="$(usb_sysfs_name_match)" && { printf '%s' "$d"; return 0; }
+d="$(usb_pcsc_match)"       && { printf '%s' "$d"; return 0; }
+return 1
+}
+usb_present() {
+if [ -z "$USB_CACHE" ]; then
+USB_DESC="$(usb_token_desc || true)"
+if [ -n "$USB_DESC" ]; then USB_CACHE=1; else USB_CACHE=0; fi
+fi
+[ "$USB_CACHE" = "1" ]
+}
+eimza_needed() {
+[ "$SKIP_USB_CHECK" = "1" ] && return 0
+usb_present
+}
+require_usb_token() {
+[ "$MODE" = "revert" ] && return 0
+if [ "$SKIP_USB_CHECK" = "1" ]; then
+warn "USB e-imza cihaz denetimi atlandı (--skip-usb-check)."
+return 0
+fi
+if usb_present; then
+log "E-imza cihazı bulundu: $USB_DESC"
+return 0
+fi
+case "$MODE" in
+check|verify)
+warn "Takılı e-imza cihazı bulunamadı"
+warn "Teşhis modu: işlem sürüyor; okuyucu takılı değilse sonuç olumsuz olabilir."
+return 0 ;;
+esac
+printf '%s\n' "Takılı e-imza cihazı bulunamadı"
+printf '%s\n' "E-imza kullanıcısı değilseniz Simes E-İmza uygulamasını kurmanıza gerek yok."
+printf '%s\n' "Cihazınız takılıysa USB bağlantısını denetleyip betiği yeniden çalıştırın."
+printf '%s\n' "Sürücü/cihaz bilgisi: $KAMUSM_URL"
+exit 3
+}
 # --------------------------------------------------------------------------
 # Tekil sistem mesajları
 # --------------------------------------------------------------------------
@@ -267,6 +433,10 @@ apt_hint "$mode"; return 1
 }
 ensure_akia() {
 local st
+if ! eimza_needed; then
+log "akia: atlandı — takılı e-imza cihazı yok, sürücüye gerek yok"
+return 0
+fi
 st="$(akia_state)"
 case "$st" in
 ok) log "akia: kurulu ve sağlam"; return 0 ;;
@@ -279,6 +449,7 @@ akia_installed && log "akia: kuruldu ($(dpkg-query -W -f='${Version}' "$AKIA_PKG
 return 0
 }
 ensure_pcscd() {
+eimza_needed || return 0
 if systemctl is-active --quiet pcscd.service 2>/dev/null || systemctl is-active --quiet pcscd.socket 2>/dev/null; then return 0; fi
 if [ "$(id -u)" -eq 0 ]; then
 systemctl start pcscd.socket 2>/dev/null || systemctl start pcscd.service 2>/dev/null || true
@@ -305,6 +476,7 @@ err "--system-setup root yetkisi gerektirir."
 err "Yönetici olarak: sudo $0 --system-setup"
 return 2
 fi
+require_usb_token
 log "Sistem katmanı hazırlanıyor (akia, unzip, indirici, pcscd)..."
 ensure_akia || rc=2
 if command -v unzip >/dev/null 2>&1; then log "unzip: kurulu"
@@ -487,8 +659,14 @@ esac
 do_check() {
 local d="$1" state astate iv
 if [ "$NO_DEPS" -eq 0 ]; then
+if eimza_needed; then
 astate="$(akia_state)"
-[ "$astate" = "ok" ] && log "akia: kurulu ve sağlam" || log "akia: $(akia_state_text "$astate") -> sistem katmanı gerekli"
+[ "$astate" = "ok" ] && log "akia: kurulu ve sağlam" \
+|| log "akia: $(akia_state_text "$astate") -> sistem katmanı gerekli"
+else
+astate="ok"
+log "akia: gerekmiyor (takılı e-imza cihazı yok)"
+fi
 fi
 iv="$(installed_version "$d")"
 log "$d: kurulu sürüm ${iv:-bilinmiyor}"
@@ -589,7 +767,9 @@ local d="$1" out rc classes prop errout errfile
 local -a jvm_args=()
 [ -x "$d/jre/bin/java" ] || { err "java yok: $d/jre/bin/java"; return 2; }
 [ -f "$d/simes-desktop-agent.jar" ] || { err "jar yok: $d/simes-desktop-agent.jar"; return 2; }
-if [ "$NO_DEPS" -eq 0 ] && [ "$(akia_state)" != "ok" ]; then err "Uyarı: akia $(akia_state_text "$(akia_state)")"; fi
+if [ "$NO_DEPS" -eq 0 ] && eimza_needed && [ "$(akia_state)" != "ok" ]; then
+err "Uyarı: akia $(akia_state_text "$(akia_state)")"
+fi
 classes="$(verify_classes)"
 if agent_ok "$d"; then
 jvm_args+=("$AGENT_ARG"); jvm_args+=("-Dsun.security.smartcardio.library=$BARE_OVERRIDE")
@@ -606,7 +786,7 @@ case "$errout" in *CardException*) err "İpucu: systemctl status pcscd.socket; p
 return 2
 }
 # --------------------------------------------------------------------------
-# İndirme göstergesi (sabit genişlik + rastgele tek harf)
+# İndirme göstergesi
 # --------------------------------------------------------------------------
 progress_init() {
 case "$PROGRESS_MODE" in dots|simple|bar|none) ;; *) PROGRESS_MODE="dots" ;; esac
@@ -650,18 +830,15 @@ done
 printf '%s' "$out"
 }
 # --------------------------------------------------------------------------
-# Sayfa / URL çözümü (dayanıklı)
+# P1 + P2: Sayfa çekme ve URL sabitleme
 # --------------------------------------------------------------------------
 fetch_page() {
 local url="$1" out=""
 if command -v curl >/dev/null 2>&1; then
-out="$(curl -sL --connect-timeout 10 --max-time 20 --retry 2 -A "$UA" "$url" 2>/dev/null || true)"
-if [ -z "$out" ]; then
-out="$(curl -skL --connect-timeout 10 --max-time 20 -A "$UA" "$url" 2>/dev/null || true)"
-fi
+out="$(curl ${CURL_TLS[@]+"${CURL_TLS[@]}"} -sL --connect-timeout 10 --max-time 20 --retry 2 -A "$UA" "$url" 2>/dev/null || true)"
 fi
 if [ -z "$out" ] && command -v wget >/dev/null 2>&1; then
-out="$(wget -qO- --timeout=20 --tries=2 --user-agent="$UA" "$url" 2>/dev/null || true)"
+out="$(wget ${WGET_TLS[@]+"${WGET_TLS[@]}"} -qO- --timeout=20 --tries=2 --user-agent="$UA" "$url" 2>/dev/null || true)"
 fi
 printf '%s' "$out"
 }
@@ -670,9 +847,10 @@ local page url rel
 page="$(fetch_page "$SIMES_PAGE")"
 [ "${SIMES_DEBUG:-0}" = "1" ] && err "Tanılama: sayfa bayt sayısı = ${#page}"
 page="$(printf '%s' "$page" | sed -e 's/&#0*38;/\&/g' -e 's/&amp;/\&/g' -e 's|\\/|/|g')"
-url="$(printf '%s' "$page" | grep -oiE "https?://[^\"'<>[:space:]]+\.zip" | grep -i 'simes' | head -n1)"
+# Yalnızca https + ms.hmb.gov.tr/uploads/YYYY/MM/ + bilinen ad biçimleri
+url="$(printf '%s' "$page" | grep -oE 'https://ms\.hmb\.gov\.tr/uploads/[0-9]{4}/[0-9]{2}/(SimesIstemci_unix_[A-Za-z0-9_.-]+|simes-desktop-agent-[A-Za-z0-9_.-]+)\.zip' | head -n1)"
 if [ -z "$url" ]; then
-rel="$(printf '%s' "$page" | grep -oiE "/uploads/[^\"'<>[:space:]]+\.zip" | grep -i 'simes' | head -n1)"
+rel="$(printf '%s' "$page" | grep -oE '/uploads/[0-9]{4}/[0-9]{2}/(SimesIstemci_unix_[A-Za-z0-9_.-]+|simes-desktop-agent-[A-Za-z0-9_.-]+)\.zip' | head -n1)"
 [ -n "$rel" ] && url="https://ms.hmb.gov.tr$rel"
 fi
 [ "${SIMES_DEBUG:-0}" = "1" ] && err "Tanılama: bulunan URL = ${url:-yok}"
@@ -688,6 +866,16 @@ file_magic() { head -c4 -- "$1" 2>/dev/null | od -An -tx1 | tr -d ' \n'; }
 is_zip_file() { [ "$(file_magic "$1")" = "504b0304" ]; }
 is_sh_file()  { [ "$(head -c2 -- "$1" 2>/dev/null)" = "#!" ]; }
 zip_ok()      { is_zip_file "$1" && unzip -tq -- "$1" >/dev/null 2>&1; }
+# P5: Zip Slip — mutlak yol veya .. içeren girdileri reddet
+zip_paths_safe() {
+local entries
+entries="$(unzip -Z1 -- "$1" 2>/dev/null)" || return 1
+[ -n "$entries" ] || return 1
+if printf '%s\n' "$entries" | grep -qE '(^/|(^|/)\.\.(/|$))'; then
+return 1
+fi
+return 0
+}
 ensure_unzip() {
 local rc
 command -v unzip >/dev/null 2>&1 && return 0
@@ -710,17 +898,14 @@ sys_missing_add indirici
 err "İndirici: kurulu değil (sistem katmanı gerekli)"
 return 2
 }
-# 0=hazır, 1=portal(HTML), 2=bağlantı yok
+# 0=hazır, 1=portal(HTML), 2=bağlantı/TLS hatası
 net_ready() {
 local url="$1" hdr ct rc
 if command -v curl >/dev/null 2>&1; then
-hdr="$(curl -sIL --connect-timeout 5 --max-time 10 -A "$UA" "$url" 2>/dev/null)"; rc=$?
-if [ "$rc" -ne 0 ]; then
-hdr="$(curl -skIL --connect-timeout 5 --max-time 10 -A "$UA" "$url" 2>/dev/null)"; rc=$?
+hdr="$(curl ${CURL_TLS[@]+"${CURL_TLS[@]}"} -sIL --connect-timeout 5 --max-time 10 -A "$UA" "$url" 2>/dev/null)"; rc=$?
 [ "$rc" -ne 0 ] && return 2
-fi
 else
-hdr="$(wget --spider -S --timeout=10 --tries=1 --user-agent="$UA" "$url" 2>&1)"; rc=$?
+hdr="$(wget ${WGET_TLS[@]+"${WGET_TLS[@]}"} --spider -S --timeout=10 --tries=1 --user-agent="$UA" "$url" 2>&1)"; rc=$?
 [ "$rc" -ne 0 ] && return 2
 fi
 ct="$(printf '%s' "$hdr" | awk 'tolower($1)=="content-type:"{v=$2} END{gsub(/\r/,"",v); print v}')"
@@ -734,7 +919,10 @@ net_ready "$url"; rc=$?
 if [ "$rc" -eq 2 ]; then
 netfail=$((netfail+1))
 if [ "$netfail" -ge 3 ]; then
-err "Ağ erişimi yok veya sunucuya ulaşılamıyor. Bağlantınızı denetleyin."
+err "Sunucuya ulaşılamıyor veya TLS doğrulaması başarısız."
+err "Olası nedenler: ağ erişimi yok, kurumsal vekil sunucu sertifikası eksik."
+err "Yöneticinizden kurum CA sertifikasını kurmasını isteyin:"
+err "  sudo cp kurum-ca.crt /usr/local/share/ca-certificates/ && sudo update-ca-certificates"
 return 3
 fi
 warn "Ağ erişimi deneniyor ($netfail/3)..."
@@ -775,18 +963,18 @@ fi
 fi
 if [ "$resume" != "2" ]; then
 if command -v curl >/dev/null 2>&1; then
-total="$(curl -sIL --connect-timeout 10 --max-time 15 -A "$UA" "$url" 2>/dev/null | awk 'tolower($1)=="content-length:"{v=$2} END{gsub(/\r/,"",v); print v+0}')"
+total="$(curl ${CURL_TLS[@]+"${CURL_TLS[@]}"} -sIL --connect-timeout 10 --max-time 15 -A "$UA" "$url" 2>/dev/null | awk 'tolower($1)=="content-length:"{v=$2} END{gsub(/\r/,"",v); print v+0}')"
 else
-total="$(wget --spider -S --timeout=15 --user-agent="$UA" "$url" 2>&1 | awk 'tolower($1)=="content-length:"{v=$2} END{gsub(/\r/,"",v); print v+0}')"
+total="$(wget ${WGET_TLS[@]+"${WGET_TLS[@]}"} --spider -S --timeout=15 --user-agent="$UA" "$url" 2>&1 | awk 'tolower($1)=="content-length:"{v=$2} END{gsub(/\r/,"",v); print v+0}')"
 fi
 [ -z "$total" ] && total=0
 DL_LOG="$(mktemp "${TMPDIR:-/tmp}/simes-dl.XXXXXX")" || DL_LOG=/tmp/simes-dl.log
 progress_init
 log "Simes e-imza: indiriliyor..."
 if command -v wget >/dev/null 2>&1; then
-run_as_user "$u" wget -c --tries=2 --timeout=30 --read-timeout=120 -O "$zip" "$url" >"$DL_LOG" 2>&1 &
+run_as_user "$u" wget ${WGET_TLS[@]+"${WGET_TLS[@]}"} -c --tries=2 --timeout=30 --read-timeout=120 -O "$zip" "$url" >"$DL_LOG" 2>&1 &
 else
-run_as_user "$u" curl -C - -fL --connect-timeout 10 --retry 2 -o "$zip" "$url" >"$DL_LOG" 2>&1 &
+run_as_user "$u" curl ${CURL_TLS[@]+"${CURL_TLS[@]}"} -C - -fL --connect-timeout 10 --retry 2 -o "$zip" "$url" >"$DL_LOG" 2>&1 &
 fi
 dpid=$!
 cols=$(tput cols 2>/dev/null || echo 80)
@@ -877,56 +1065,47 @@ fi
 zip_ok "$zip" || is_sh_file "$zip" || { err "Arşiv doğrulanamadı"; return 2; }
 return 0
 }
-
-stop_simes_processes() {
-    local target_class="install4j.tr.gov.tubitak.bilgem.simes.agent.SimesClientApplication"
-    if pgrep -f "$target_class" >/dev/null 2>&1 || pgrep -f "SimesAgent" >/dev/null 2>&1; then
-        log "Arka planda çalışan SİMES süreçleri tespit edildi, sonlandırılıyor..."
-        pkill -TERM -f "$target_class" 2>/dev/null || true
-        pkill -TERM -f "SimesAgent" 2>/dev/null || true
-        sleep 2
-        
-        if pgrep -f "$target_class" >/dev/null 2>&1 || pgrep -f "SimesAgent" >/dev/null 2>&1; then
-            warn "Bazı Simes süreçleri inatçı, zorla kapatılıyor (SIGKILL)..."
-            pkill -9 -f "$target_class" 2>/dev/null || true
-            pkill -9 -f "SimesAgent" 2>/dev/null || true
-            sleep 1
-        fi
-        log "Simes süreçleri tamamen temizlendi."
-    fi
-}
-
+# P3 + P5: beyaz liste + güvenli çalıştırma + Zip Slip denetimi
 install_from_archive() {
-local u="$SIMES_USER" dl="$SIMES_DL" zip="$SIMES_ZIP" inst
+local u="$SIMES_USER" dl="$SIMES_DL" zip="$SIMES_ZIP" inst cand
+inst=""
 if zip_ok "$zip"; then
-run_as_user "$u" bash -c "cd '$dl' && unzip -o -q '$(basename "$zip")'" || { err "Çıkarma başarısız"; return 2; }
-inst="$(find "$dl" -maxdepth 2 -type f -name '*.sh' 2>/dev/null | head -n1)"
-elif is_sh_file "$zip"; then inst="$zip"
-else err "Arşiv geçersiz"; return 2; fi
-[ -z "$inst" ] && { err "Kurulum betiği bulunamadı"; return 2; }
-chmod +x "$inst"; chown "$u:$u" "$inst" 2>/dev/null || true
+if ! zip_paths_safe "$zip"; then
+err "Arşivde güvensiz yol var (dizin dışına yazma girişimi). Kurulum durduruldu."
+return 2
+fi
+( cd "$dl" && run_as_user "$u" unzip -o -q -- "${zip##*/}" ) || { err "Çıkarma başarısız"; return 2; }
+for cand in "$dl"/SimesIstemci_unix_*.sh "$dl"/simes-desktop-agent*.sh; do
+[ -f "$cand" ] && [ ! -L "$cand" ] || continue
+case "${cand##*/}" in *[!A-Za-z0-9._+-]*) continue ;; esac
+[ "$(head -c2 -- "$cand" 2>/dev/null)" = "#!" ] || continue
+inst="$cand"; break
+done
+[ -n "$inst" ] || { err "Tanınan kurulum betiği bulunamadı (ad biçimi uyuşmadı)."; return 2; }
+if ! grep -q 'install4j' "$inst" 2>/dev/null; then
+warn "Not: kurulum betiğinde install4j imzası görülmedi; ad beyaz listesiyle devam ediliyor."
+fi
+elif is_sh_file "$zip"; then
+inst="$zip"
+else
+err "Arşiv geçersiz"; return 2
+fi
+chmod +x "$inst" 2>/dev/null || true
+chown "$u:$u" "$inst" 2>/dev/null || true
 log "Simes e-imza: otomatik kurulum $u olarak..."
-run_as_user "$u" bash -c "cd '$(dirname "$inst")' && './$(basename "$inst")' -q" || warn "Kurulum hata kodu döndürdü"
-
-# Kurulum sihirbazının (-q modda) otomatik başlattığı Simes sürecini tespit edip temizleyelim
-stop_simes_processes
-
+( cd "${inst%/*}" && run_as_user "$u" "./${inst##*/}" -q ) || warn "Kurulum hata kodu döndürdü"
 return 0
 }
-
 remove_old_install() {
 local d="$1" owner rc
 owner="$(install_owner "$d")"; [ -n "$owner" ] || owner="$(id -un)"
-
-stop_simes_processes
-
 if [ -x "$d/uninstall" ]; then
 log "Eski sürüm kaldırılıyor: $d/uninstall -q ($owner)"
 if command -v timeout >/dev/null 2>&1; then
-timeout 180 run_as_user "$owner" bash -c "cd '$d' && ./uninstall -q" >/dev/null 2>&1
+( cd "$d" && timeout 180 run_as_user "$owner" ./uninstall -q ) >/dev/null 2>&1
 rc=$?
 else
-run_as_user "$owner" bash -c "cd '$d' && ./uninstall -q" >/dev/null 2>&1
+( cd "$d" && run_as_user "$owner" ./uninstall -q ) >/dev/null 2>&1
 rc=$?
 fi
 [ "$rc" -eq 0 ] && log "Kaldırma programı tamamlandı." || warn "Kaldırma programı $rc kodu döndürdü; dizin temizlenecek."
@@ -980,10 +1159,16 @@ local getent user uid home shell d st mode_arg discovered dst status worst=0
 getent="${SIMES_PCSC_FIX_GETENT:-getent}"
 [ "$(id -u)" -ne 0 ] && { err "--all yalnızca root"; return 2; }
 command -v "$getent" >/dev/null 2>&1 || { err "getent yok"; return 2; }
+require_usb_token
 if [ "$NO_DEPS" -eq 0 ] && [ "$MODE" != "revert" ]; then
 if [ "$MODE" = "check" ]; then
+if eimza_needed; then
 local astate; astate="$(akia_state)"
-[ "$astate" = "ok" ] && printf 'akia: kurulu ve sağlam\n' || { printf 'akia: %s -> sistem katmanı gerekli\n' "$(akia_state_text "$astate")"; worst=1; }
+[ "$astate" = "ok" ] && printf 'akia: kurulu ve sağlam\n' \
+|| { printf 'akia: %s -> sistem katmanı gerekli\n' "$(akia_state_text "$astate")"; worst=1; }
+else
+printf 'akia: gerekmiyor (takılı e-imza cihazı yok)\n'
+fi
 else ensure_system_layer || worst=2; fi
 fi
 while IFS=: read -r user _ uid _ _ home shell; do
@@ -1001,9 +1186,9 @@ while IFS= read -r d; do
 mode_arg=""
 case "$MODE" in check) mode_arg="--check" ;; revert) mode_arg="--revert" ;; verify) mode_arg="--verify" ;; esac
 if command -v runuser >/dev/null 2>&1; then
-timeout 10 runuser -u "$user" -- "$SELF" --dir "$d" ${mode_arg:+"$mode_arg"} --no-upgrade --no-deps --quiet >/dev/null 2>&1
+timeout 10 runuser -u "$user" -- "$SELF" --dir "$d" ${mode_arg:+"$mode_arg"} --no-upgrade --no-deps --skip-usb-check --quiet >/dev/null 2>&1
 else
-timeout 10 su -s /bin/sh -c "$(printf '%q --dir %q %s --no-upgrade --no-deps --quiet' "$SELF" "$d" "$mode_arg")" "$user" >/dev/null 2>&1
+timeout 10 su -s /bin/sh -c "$(printf '%q --dir %q %s --no-upgrade --no-deps --skip-usb-check --quiet' "$SELF" "$d" "$mode_arg")" "$user" >/dev/null 2>&1
 fi
 st=$?; status="$(mode_status "$st")"
 printf '%s: %s\n' "$user" "$status"
@@ -1034,8 +1219,10 @@ if [ "$MODE" = "system" ]; then system_setup; exit $?; fi
 if [ "$ALL" -eq 1 ]; then do_all; exit $?; fi
 if [ -n "$TARGET_DIR" ]; then
 is_install "$TARGET_DIR" || { err "SiMES kurulumu bulunamadı: $TARGET_DIR"; exit 2; }
+require_usb_token
 run_for "$TARGET_DIR"; exit $?
 fi
+require_usb_token
 if [ "$MODE" = "repair" ]; then
 CHOME="$(calling_home)"
 D="$CHOME/SimesIstemci"
