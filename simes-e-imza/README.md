@@ -58,3 +58,56 @@ Notlar
     --install için unzip ve curl/wget gerekir; arşiv indirildikten sonra
     bütünlüğü doğrulanır.
     Gereksinimler: bash, coreutils, pcsc-lite, akia (apt üzerinden).
+
+
+## Güncelleme Notları — 30-11-2026
+
+### USB e-imza cihaz denetimi (yeni)
+- Betik başlangıçta takılı e-imza cihazını arar; **bulunamazsa hiçbir işlem yapmadan çıkar (çıkış 3)**.
+  `lsusb` kurulu olmasa da çalışır, root gerektirmez.
+   hub / mouse / klavye / LED gibi aygıtlar elenir.
+- Denetim **tüm giriş yollarında** geçerli: varsayılan, `--install`, `--system-setup`, `--all`, `--dir`.
+- Atlanabilir: `--skip-usb-check` veya `SIMES_SKIP_USB_CHECK=1` (ön-hazırlık için).
+
+### akia ve pcscd 
+- Cihaz yoksa **akia sürücüsü kurulmaz, pcscd başlatılmaz** — gereksiz sistem değişikliği yapılmaz.
+- `--check` raporunda `akia: gerekmiyor (takılı e-imza cihazı yok)` yazılır, çıkış kodu yazdırılır.
+
+### İndirme göstergesi (değişti)
+- Alternatif kipler: `--simple-progress`, `--bar-progress`, `--no-progress`.
+
+### Düzeltilen hatalar
+- Ağ / portal / bağlantı yok ayrımı yapıldı; çevrimdışıysa mevcut kurulum yamalanıyor.
+- Bozuk/yarım arşiv doğrulanmadan kullanılıyordu → PK imzası + `unzip -t` denetimi, kaldığı yerden devam edecek.
+
+### Yeni seçenekler
+```
+--system-setup     Sistem katmanı (root, makine başına bir kez)
+--skip-usb-check   USB cihaz denetimini atla
+--force-reinstall  Sürüm ne olursa olsun kaldırıp yeniden kur
+--no-upgrade       Yükseltme adımını atla, yalnızca yamala
+--progress=KİP     dots | simple | bar | none
+```
+
+### Çıkış kodları
+| Kod | Anlam |
+|---|---|
+| 0 | Başarılı |
+| 1 | Eksik katman / onarım gerekli |
+| 2 | Hata |
+| **3** | **Takılı e-imza cihazı bulunamadı** |
+
+## Güvenlik Güncellemeleri
+
+TLS doğrulama **varsayılan açık**
+- **TLS hatasında güvensiz moda düşülmez.** Bunun yerine:
+  ```
+  Sunucuya ulaşılamıyor veya TLS doğrulaması başarısız.
+  Olası nedenler: ağ erişimi yok, kurumsal vekil sunucu sertifikası eksik.
+  Yöneticinizden kurum CA sertifikasını kurmasını isteyin:
+    sudo cp kurum-ca.crt /usr/local/share/ca-certificates/ && sudo update-ca-certificates
+  ```
+
+
+
+  
