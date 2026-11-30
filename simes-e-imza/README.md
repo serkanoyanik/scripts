@@ -80,13 +80,14 @@ Notlar
 - Ağ / portal / bağlantı yok ayrımı yapıldı; çevrimdışıysa mevcut kurulum yamalanıyor.
 - Bozuk/yarım arşiv doğrulanmadan kullanılıyordu → PK imzası + `unzip -t` denetimi, kaldığı yerden devam edecek.
 
-### Yeni seçenekler
-```
+## Yeni seçenekler
+
 --system-setup     Sistem katmanı (root, makine başına bir kez)
 --skip-usb-check   USB cihaz denetimini atla
 --force-reinstall  Sürüm ne olursa olsun kaldırıp yeniden kur
 --no-upgrade       Yükseltme adımını atla, yalnızca yamala
 --progress=KİP     dots | simple | bar | none
+
 ```
 
 ### Çıkış kodları
